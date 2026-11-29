@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
 - **Live H264 video stream: `start_video_stream/1`.** The camera is encoded in
   hardware (VideoToolbox on iOS, MediaCodec on Android) and the calling
