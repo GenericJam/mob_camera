@@ -15,19 +15,31 @@
   ],
   nifs: [
     # iOS: Objective-C NIF — UIImagePickerController capture, a shared
-    # AVCaptureSession for preview + frame streaming (vImage resize/convert),
+    # AVCaptureSession for preview + frame streaming (vImage resize/convert)
+    # + the VideoToolbox H264 video stream, the MobCamera.PreviewView UIView,
     # and the :camera permission flow. lang: :objc -> compiled as ObjC
     # (-fobjc-arc); platform: :ios so it isn't pulled into the Android build.
     %{module: :mob_camera_nif, native_dir: "priv/native/ios", lang: :objc, platform: :ios},
     # Android: zig NIF bridging to CameraX via the Kotlin MobCameraBridge.
     %{module: :mob_camera_nif, native_dir: "priv/native/jni", lang: :zig, platform: :android}
   ],
-  # DESCOPE: the live-preview VIEW stays in mob core for now (its renderer node
-  # reads the session this plugin's NIF owns, via a weak extern). So this plugin
-  # does NOT ship a preview component yet — apps use `Mob.UI.camera_preview`
-  # (core) for the view + `MobCamera.start_preview/2` (this plugin) to activate
-  # the session. The preview-as-plugin-component move waits on the plugin
-  # native-view-bound-to-state capability (see EXTRACTION.md).
+  # MobCamera.PreviewView: the self-view of the camera the video stream uses.
+  # Core's Mob.UI.camera_preview (`<CameraPreview>` in ~MOB) stays in mob core
+  # and still displays this plugin's shared session on iOS via the
+  # `extern g_preview_session` (see EXTRACTION.md); this view is the plugin's
+  # own, placed with MobCamera.preview_view/1 / Mob.UI.native_view.
+  ui_components: [
+    %{
+      tag: "CameraPreview",
+      atom: :camera_preview_view,
+      props: [:id, :width, :height],
+      # Registry key = Elixir module name, dots → underscores (the
+      # Mob.Component convention). Android: the factory opts into mob_dev's
+      # generated registration, qualified with the bridge package.
+      ios: %{view_module: "MobCamera_PreviewView", swift_struct: "MobCameraPreviewNativeView"},
+      android: %{composable: "MobCamera_PreviewView", factory: "MobCameraPreviewView"}
+    }
+  ],
   permissions: [
     # iOS handler self-registered at NIF load (mob_camera_request_permission ->
     # AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo); Android mapping
@@ -36,7 +48,7 @@
     %{capability: :camera, ios: %{handler: "mob_camera_request_permission"}}
   ],
   android: %{
-    bridge_kt: "priv/native/android/MobCameraBridge.kt",
+    bridge_kt: ["priv/native/android/MobCameraBridge.kt", "priv/native/android/MobCameraVideo.kt"],
     bridge_class: "io.mob.camera.MobCameraBridge",
     permissions: [
       "android.permission.CAMERA",
@@ -65,7 +77,8 @@
     # carry the FileProvider in their template.
   },
   ios: %{
-    frameworks: ["AVFoundation", "Photos", "MobileCoreServices"],
+    frameworks: ["AVFoundation", "Photos", "MobileCoreServices", "VideoToolbox", "CoreMedia", "CoreVideo"],
+    swift_files: ["priv/native/ios/MobCameraPreviewNativeView.swift"],
     plist_keys: %{
       "NSCameraUsageDescription" => "The camera is used for capture and preview."
       # NSMicrophoneUsageDescription stays in core (audio); video capture relies

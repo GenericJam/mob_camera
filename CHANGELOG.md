@@ -8,6 +8,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- **Live H264 video stream: `start_video_stream/1`.** The camera is encoded in
+  hardware (VideoToolbox on iOS, MediaCodec on Android) and the calling
+  process gets `{:camera, :video_frame, %{bytes, keyframe, width, height,
+  timestamp_ms}}` per frame: one Annex-B access unit, SPS/PPS in-band on
+  every keyframe, Constrained Baseline without B-frames, upright portrait,
+  never mirrored. Options `:facing`, `:width`, `:height` (even, `16..1920`),
+  `:fps` (`1..30`), `:bitrate` (`50_000..20_000_000`), `:keyframe_interval`
+  (whole seconds, `1..60`), validated by `video_stream_opts/1` and honoured
+  on both platforms without clamping (`{:error, {:unsupported, _}}` when a
+  device can't); asynchronous failures arrive as
+  `{:camera, :video_error, reason}`. With
+  `set_video_facing/1` (switch camera without a restart, next frame a
+  keyframe), `request_keyframe/0`, `set_video_bitrate/1`,
+  `stop_video_stream/0` and `video_stats/0`.
+- **`MobCamera.PreviewView`** (`preview_view/1`), a native view showing the
+  stream's camera, aspect-fill, mirrored for the front camera. iOS: an
+  `AVCaptureVideoPreviewLayer` on the shared session.
+
+### Changed
+- iOS: `stop_preview/1` leaves the camera to a running video stream, which
+  releases it when it stops. The manifest links VideoToolbox, CoreMedia and
+  CoreVideo, and ships `MobCameraPreviewNativeView.swift`.
+
 ## [0.1.15] - 2026-10-18
 
 ### Fixed
