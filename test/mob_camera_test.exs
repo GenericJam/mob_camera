@@ -51,9 +51,42 @@ defmodule MobCameraTest do
         assert File.dir?(Path.join(@plugin_dir, dir)), "missing #{dir}"
       end
 
-      assert File.exists?(Path.join(@plugin_dir, m.android.bridge_kt))
+      for kt <- List.wrap(m.android.bridge_kt) do
+        assert File.exists?(Path.join(@plugin_dir, kt)), "missing #{kt}"
+      end
+    end
+
+    test "ships MobCamera.PreviewView as a native view on both platforms", %{manifest: m} do
+      assert [view] = m.ui_components
+      assert view.tag == "CameraPreview"
+      assert view.props == [:id, :width, :height]
+      # Registry key = the Mob.Component module name, dots → underscores.
+      assert view.ios.view_module == "MobCamera_PreviewView"
+      assert view.android.composable == "MobCamera_PreviewView"
+      assert Code.ensure_loaded?(MobCamera.PreviewView)
+
+      # The bootstrap instantiates the Swift struct by name; the struct reaches
+      # the ObjC view by class name and selector, which the compiler can't check.
+      assert [swift] = m.ios.swift_files
+      swift_src = File.read!(Path.join(@plugin_dir, swift))
+      assert swift_src =~ "public struct #{view.ios.swift_struct}: View"
+      assert swift_src =~ "public init(props: [String: Any])"
+      [_, class] = Regex.run(~r/NSClassFromString\("(\w+)"\)/, swift_src)
+      [_, selector] = Regex.run(~r/NSSelectorFromString\("(\w+)"\)/, swift_src)
+
+      objc_src = File.read!(Path.join(@plugin_dir, "priv/native/ios/mob_camera_nif.m"))
+      assert objc_src =~ "@implementation #{class}"
+      assert objc_src =~ "+ (instancetype)#{selector} {"
+    end
+
+    test "links the frameworks the iOS video stream uses", %{manifest: m} do
+      for framework <- ~w(AVFoundation VideoToolbox CoreMedia CoreVideo) do
+        assert framework in m.ios.frameworks
+      end
     end
   end
+
+  defp bridge_kt(m), do: m.android.bridge_kt |> List.wrap() |> hd()
 
   describe "android capture threading (regression)" do
     # The camera NIF callback arrives on a BEAM scheduler thread, but
@@ -64,7 +97,7 @@ defmodule MobCameraTest do
     # Source-level because JNI threading isn't exercisable from mix test (see AGENTS.md).
     setup do
       {:ok, m} = Manifest.load(@plugin_dir)
-      %{src: File.read!(Path.join(@plugin_dir, m.android.bridge_kt))}
+      %{src: File.read!(Path.join(@plugin_dir, bridge_kt(m)))}
     end
 
     test "registers + launches the ActivityResult inside runOnUiThread", %{src: src} do
@@ -94,14 +127,16 @@ defmodule MobCameraTest do
       %{src: File.read!(Path.join(@plugin_dir, "priv/native/ios/mob_camera_nif.m"))}
     end
 
-    defp stop_preview_body(src) do
-      [_, body] =
-        Regex.run(
-          ~r/nif_camera_stop_preview\(ErlNifEnv \*env, int argc, const ERL_NIF_TERM argv\[\]\) \{(.*?)\n\}/s,
-          src
-        )
-
+    defp c_body(src, signature) do
+      [_, body] = Regex.run(~r/#{Regex.escape(signature)} \{(.*?)\n\}/s, src)
       body
+    end
+
+    defp stop_preview_body(src) do
+      c_body(
+        src,
+        "nif_camera_stop_preview(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])"
+      )
     end
 
     test "teardown runs on mob_camera_queue(), not the main queue", %{src: src} do
@@ -113,18 +148,64 @@ defmodule MobCameraTest do
 
       refute String.trim(body) =~ ~r/^dispatch_async\(dispatch_get_main_queue\(\)/,
              "teardown must not mutate the session globals directly on the main queue"
+
+      assert body =~ "mob_camera_drop_session();"
     end
 
     test "nils every session-identity global, not just g_preview_session", %{src: src} do
-      body = stop_preview_body(src)
+      body = c_body(src, "static void mob_camera_drop_session(void)")
 
       for global <-
             ~w(g_preview_session g_camera_input g_camera_facing g_frame_output g_frame_delegate) do
         assert body =~ "#{global} = nil;",
-               "#{global} must be nilled in stop_preview, or the next ensure_session's " <>
-                 "fast path matches stale state and silently skips adding an input " <>
-                 "to the new session"
+               "#{global} must be nilled when the session is dropped, or the next " <>
+                 "ensure_session's fast path matches stale state and silently skips " <>
+                 "adding an input to the new session"
       end
+
+      # The video stream's output lives on the session: it goes first.
+      assert body =~ ~r/^\s*mob_video_teardown\(\);/
+    end
+  end
+
+  describe "iOS video stream follows every shared-input swap (review P2 regression)" do
+    # start_preview / start_frame_stream with another facing swap the shared
+    # session's camera input under a running video stream. The swap remakes
+    # the video output's connection (rotation, mirroring) and changes the
+    # device (frame rate), so the stream must be reconfigured wherever the
+    # input changes — in mob_camera_ensure_session, which every swap goes
+    # through — not only in set_video_facing. Source-level: AVCaptureSession
+    # isn't exercisable from `mix test`.
+    setup do
+      %{src: File.read!(Path.join(@plugin_dir, "priv/native/ios/mob_camera_nif.m"))}
+    end
+
+    test "ensure_session reconfigures the stream after an input change", %{src: src} do
+      body = c_body(src, "static BOOL mob_camera_ensure_session(NSString *facing)")
+      assert body =~ "mob_video_input_changed();"
+
+      [_, after_commit] = String.split(body, "commitConfiguration];", parts: 2)
+      assert after_commit =~ "mob_video_input_changed();"
+    end
+
+    test "the reconfiguration re-orients, restores fps, updates facing, forces a keyframe",
+         %{src: src} do
+      body = c_body(src, "static void mob_video_input_changed(void)")
+
+      for call <- [
+            "mob_video_orient();",
+            "mob_video_set_device_fps(g_enc_fps);",
+            "g_video_facing =",
+            "atomic_store(&g_force_keyframe, true);",
+            "mob_camera_publish_session();"
+          ] do
+        assert body =~ call, "mob_video_input_changed must do #{call}"
+      end
+    end
+
+    test "no other code swaps the shared session's input", %{src: src} do
+      assert [_one] = Regex.scan(~r/\[g_preview_session addInput:input\]/, src)
+      assert [_one] = Regex.scan(~r/\[g_preview_session removeInput:/, src)
     end
   end
 
@@ -214,7 +295,13 @@ defmodule MobCameraTest do
             camera_stop_preview: 0,
             camera_start_frame_stream: 1,
             camera_stop_frame_stream: 0,
-            camera_snap: 1
+            camera_snap: 1,
+            camera_start_video_stream: 1,
+            camera_set_video_facing: 1,
+            camera_request_keyframe: 0,
+            camera_set_video_bitrate: 1,
+            camera_stop_video_stream: 0,
+            camera_video_stats: 0
           ] do
         assert fa in exports, "#{inspect(fa)} missing from mob_camera_nif exports"
       end
@@ -361,7 +448,16 @@ defmodule MobCameraTest do
             frame_stream_opts: 1,
             snap: 0,
             snap: 1,
-            snap_opts: 1
+            snap_opts: 1,
+            start_video_stream: 0,
+            start_video_stream: 1,
+            video_stream_opts: 1,
+            set_video_facing: 1,
+            request_keyframe: 0,
+            set_video_bitrate: 1,
+            stop_video_stream: 0,
+            video_stats: 0,
+            preview_view: 1
           ] do
         assert fa in exports, "#{inspect(fa)} missing from MobCamera"
       end
@@ -409,7 +505,7 @@ defmodule MobCameraTest do
       {:ok, m} = Manifest.load(@plugin_dir)
 
       %{
-        kt: File.read!(Path.join(@plugin_dir, m.android.bridge_kt)),
+        kt: File.read!(Path.join(@plugin_dir, bridge_kt(m))),
         zig: File.read!(Path.join(@plugin_dir, "priv/native/jni/mob_camera_nif.zig"))
       }
     end
@@ -458,7 +554,7 @@ defmodule MobCameraTest do
       {:ok, m} = Manifest.load(@plugin_dir)
 
       %{
-        kt: File.read!(Path.join(@plugin_dir, m.android.bridge_kt)),
+        kt: File.read!(Path.join(@plugin_dir, bridge_kt(m))),
         zig: File.read!(Path.join(@plugin_dir, "priv/native/jni/mob_camera_nif.zig"))
       }
     end
@@ -484,7 +580,7 @@ defmodule MobCameraTest do
       {:ok, m} = Manifest.load(@plugin_dir)
 
       %{
-        kt: File.read!(Path.join(@plugin_dir, m.android.bridge_kt)),
+        kt: File.read!(Path.join(@plugin_dir, bridge_kt(m))),
         zig: File.read!(Path.join(@plugin_dir, "priv/native/jni/mob_camera_nif.zig"))
       }
     end

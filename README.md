@@ -1,12 +1,13 @@
 # mob_camera
 
-Native camera capture, live preview, and frame streaming for apps built with
-[Mob](https://hexdocs.pm/mob) — `Mob.Camera`, extracted from mob core as a plugin.
+Native camera capture, live preview, frame streaming and a hardware H264
+video stream for apps built with [Mob](https://hexdocs.pm/mob) — `Mob.Camera`,
+extracted from mob core as a plugin.
 
 iOS: `UIImagePickerController` + a shared `AVCaptureSession` (vImage frame
-conversion), `AVCapturePhotoOutput` for headless stills. Android:
-`TakePicture`/`CaptureVideo` activity contracts, CameraX `ImageCapture` for
-headless stills.
+conversion, VideoToolbox H264), `AVCapturePhotoOutput` for headless stills.
+Android: `TakePicture`/`CaptureVideo` activity contracts, CameraX
+`ImageCapture` for headless stills, CameraX + MediaCodec for the H264 stream.
 
 ## Platform support
 
@@ -16,6 +17,7 @@ headless stills.
 | `snap/1` (headless still, no UI) | ✅ (`:no_camera` on the simulator) | ✅ |
 | `start_preview/2` + `Mob.UI.camera_preview/1` | ✅ live feed | ⏳ accepted, renders nothing |
 | `start_frame_stream/2` | ✅ delivers frames | ⏳ accepted, delivers nothing |
+| `start_video_stream/1` (H264) + `MobCamera.PreviewView` | ✅ VideoToolbox | ✅ MediaCodec |
 
 Capture works fully on both platforms today. Live preview and frame streaming
 are **iOS-only** for now — on Android, `start_preview/2` and
@@ -121,6 +123,93 @@ socket = MobCamera.start_preview(socket, facing: :back)
 {Mob.UI.camera_preview(facing: :back)}
 ```
 
+### Live H264 video stream
+
+`start_video_stream/1` encodes the camera in hardware and sends the calling
+process one H264 access unit per frame — what a WebRTC sender
+(`MobWebrtc.send_h264/4`) takes:
+
+```elixir
+:ok = MobCamera.start_video_stream(facing: :front, width: 480, height: 640,
+                                   fps: 24, bitrate: 800_000, keyframe_interval: 2)
+
+def handle_info({:camera, :video_frame, %{bytes: annex_b, keyframe: kf?, width: 480,
+                                          height: 640, timestamp_ms: t}}, socket), do: ...
+def handle_info({:camera, :video_error, reason}, socket), do: ...  # e.g. {:encoder, detail}
+
+:ok = MobCamera.set_video_facing(:back)     # no restart; the next frame is a keyframe
+:ok = MobCamera.request_keyframe()          # e.g. on an RTCP PLI
+:ok = MobCamera.set_video_bitrate(500_000)  # e.g. from congestion feedback
+MobCamera.video_stats()  # %{running, facing, width, height, frames_encoded, keyframes,
+                         #   bytes, fps_measured, dropped}
+:ok = MobCamera.stop_video_stream()         # no frame follows
+```
+
+- `bytes` is one Annex-B access unit (start codes); every keyframe carries its
+  SPS and PPS in-band. Constrained Baseline, no B-frames, 4:2:0, real-time
+  encoder mode: decodable by browsers and `MobWebrtc.VideoView`.
+- Frames are rotated upright to the portrait `width` × `height` (camera
+  image center-cropped to that aspect) and never mirrored.
+- Limits, checked before anything reaches the camera and honoured on both
+  platforms without clamping: `width`/`height` even, `16..1920`; `fps`
+  `1..30`; `bitrate` `50_000..20_000_000` (also for `set_video_bitrate/1`);
+  `keyframe_interval` whole seconds `1..60`.
+- `start_video_stream/1` answers `{:error, reason}` for bad options
+  (`{:invalid_option, key, value}` / `{:unknown_option, key}`),
+  `:permission_denied` (request `:camera` first), `:no_camera`,
+  `:already_running`, `{:unsupported, _}` (below), `{:encoder, detail}`, and
+  on iOS `:busy` when the shared session can't take another video output.
+- Android only: `start_video_stream/1` answers `{:error, :stopping}` while a
+  previous stream is still tearing down; `stop_video_stream/0` answers
+  `{:error, :stopping}` when its teardown outlasts 5 s (no frame follows
+  either way); `set_video_facing/1` returns once the new camera's first frame
+  (a keyframe) is delivered, or `{:error, :timeout}` after 3 s, and answers
+  `{:error, :switching}` at once while another switch is pending; and
+  `{:camera, :video_error, :host_destroyed}` arrives when the host activity is
+  destroyed (the stream is torn down first).
+- No microphone: the stream is video only.
+- Android: CameraX `Preview` → a GL pass into the MediaCodec encoder (and
+  into each `MobCamera.PreviewView`), API 23+.
+- In the background the stream pauses; it is not stopped, and no foreground
+  service keeps the camera. Android: while the host activity is stopped the
+  camera is closed and no frame is sent; the encoder and the stream stay
+  (`video_stats/0` says `running: true`, `fps_measured` falls to 0), and when
+  the activity starts again the camera reopens and the first frame is a
+  keyframe. iOS: the system interrupts the `AVCaptureSession` while the app is
+  in the background (no camera for background apps), so no frame is sent;
+  when the interruption ends the session resumes, and if VideoToolbox
+  invalidated the encoder meanwhile it is rebuilt, starting with a keyframe.
+- `{:error, {:unsupported, :size | :fps | :bitrate}}`: an accepted value
+  this device can't do (Android: the encoder refuses the size, size + fps or
+  bitrate, or the camera can't reach the fps; iOS: the camera can't reach the
+  fps). `set_video_facing/1` gives `{:unsupported, :fps}` when the other
+  camera can't, and stays on the current one.
+
+The self-view is a native view showing the stream's camera, aspect-fill,
+mirrored for the front camera:
+
+```elixir
+# in render/1:
+{MobCamera.preview_view(id: :self_view, width: 108, height: 156)}
+# or, in ~MOB: <NativeView module={MobCamera.PreviewView} id={:self_view} width={108} height={156} />
+```
+
+(`<CameraPreview>` in `~MOB` is core's `Mob.UI.camera_preview/1`.) iOS: an
+`AVCaptureVideoPreviewLayer` on the shared session; it is black while no
+session runs. On iOS the stream shares the `start_preview/2` session: it sets
+that session's preset to about the encoded size while it runs, a running
+stream keeps the camera through `stop_preview/1`, and stopping the stream
+releases the camera unless a preview or frame stream still uses it. One
+session has one camera: `start_preview/2` or `start_frame_stream/2` with the
+other facing switches the running stream's camera too, as
+`set_video_facing/1` would (upright, unmirrored, a keyframe, `video_stats/0`
+reports the new facing) — except that a camera that can't reach the stream's
+fps is kept at its own rate instead of refused.
+
+Android: the preview's `SurfaceView` is a media overlay
+(`setZOrderMediaOverlay(true)`), so a picture-in-picture self-view shows over
+a full-screen `MobWebrtc.VideoView`, and UI drawn over it still shows.
+
 ## Host app requirements
 
 Photo/video capture saves through a FileProvider: `AndroidManifest.xml` must
@@ -141,8 +230,8 @@ hand-rolled hosts must add it or capture returns `:cancelled`.
   fully implemented on both platforms.
 - The preview *view* node (`Mob.UI.camera_preview/1`) stays in mob core for
   now — this plugin owns the session (`start_preview/2` / `stop_preview/1`).
-  Moving the view here, and wiring the Android CameraX binding above, both
-  wait on the plugin native-view capability.
+  Moving that view here, and wiring the Android CameraX binding above, are
+  separate from `MobCamera.PreviewView`, which shows the video stream's camera.
 - Frame size is capped at ~4 MP; mismatched aspect ratios are center-cropped
   on the long axis before scaling. `width: nil, height: nil` (both) delivers
   the camera's native resolution uncropped and unscaled (upright portrait).

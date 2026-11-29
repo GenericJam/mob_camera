@@ -18,9 +18,10 @@
 // is callable any time) and unregisters in the callback — self-contained, no
 // host MainActivity changes.
 //
-// The live PREVIEW component (MobCameraPreview) is NOT here yet: it's a Compose
-// native-view bound to this bridge's observable state, which needs the plugin
-// Compose native-view path (cf. mob_demo_signature_pad). See EXTRACTION.md.
+// The live H264 stream (start_video_stream & co.) and the MobCamera.PreviewView
+// native view live in MobCameraVideo.kt; this object only hosts their NIF entry
+// points and native delivery thunks. The older start_preview / frame-stream
+// state below is still unbound on Android (see AGENTS.md).
 package io.mob.camera
 
 import android.Manifest
@@ -468,6 +469,98 @@ object MobCameraBridge : io.mob.plugin.MobActivityAware, io.mob.plugin.MobPermis
             SnapSession(activity, pid, opts) { snapInFlight.set(false) }.start()
         }
     }
+
+    // ── Live H264 stream (MobCameraVideo.kt) ──────────────────────────────
+    // {:camera, :video_frame, %{bytes, keyframe, width, height, timestamp_ms}}.
+    // MUST match mob_camera_nif.zig's nativeDeliverVideoFrame slot-for-slot.
+    @JvmStatic external fun nativeDeliverVideoFrame(
+        pid: Long,
+        bytes: ByteArray,
+        keyframe: Boolean,
+        width: Int,
+        height: Int,
+        timestampMs: Long,
+    )
+
+    // {:camera, :video_error, reason} (detail == null) or
+    // {:camera, :video_error, {reason, detail_binary}}.
+    @JvmStatic external fun nativeDeliverVideoError(
+        pid: Long,
+        reason: String,
+        detail: String?,
+    )
+
+    // {:mob_camera_reply, req, result} to the caller of start/facing/stop:
+    // result "" is :ok, "reason" {:error, reason}, "reason:detail"
+    // {:error, {reason, detail}}. MUST match mob_camera_nif.zig's
+    // nativeDeliverReply slot-for-slot.
+    @JvmStatic external fun nativeDeliverReply(
+        pid: Long,
+        req: Long,
+        result: String,
+    )
+
+    // start/facing/stop can take hundreds of ms (camera rebind, teardown).
+    // Their NIFs return {:pending, req} at once without holding a scheduler;
+    // the work runs here and its result is sent back as a reply, which the
+    // MobCamera wrappers wait for. Concurrent calls run concurrently;
+    // MobCameraVideo orders them (one stream, one switch at a time).
+    private val control =
+        Executors.newCachedThreadPool { r -> Thread(r, "mob_camera_ctl") }
+
+    private fun reply(
+        pid: Long,
+        req: Long,
+        work: () -> String,
+    ) {
+        control.execute {
+            val result =
+                try {
+                    work()
+                } catch (e: Throwable) {
+                    Log.e("MobCamera", "[mob_camera] control call failed", e)
+                    "bridge_exception"
+                }
+            nativeDeliverReply(pid, req, result)
+        }
+    }
+
+    @JvmStatic
+    fun camera_start_video_stream(
+        pid: Long,
+        req: Long,
+        optsJson: String,
+    ) {
+        val activity = activityRef?.get()
+        reply(pid, req) { MobCameraVideo.start(activity, pid, optsJson) }
+    }
+
+    // Replies once the new camera's first frame (a keyframe) is out.
+    @JvmStatic
+    fun camera_set_video_facing(
+        pid: Long,
+        req: Long,
+        facing: String,
+    ) = reply(pid, req) { MobCameraVideo.setFacing(facing) }
+
+    @JvmStatic
+    fun camera_request_keyframe() = MobCameraVideo.requestKeyframe()
+
+    @JvmStatic
+    fun camera_set_video_bitrate(bps: Int): String = MobCameraVideo.setBitrate(bps)
+
+    // Replies once the stream is fully released; no frame is delivered after
+    // the reply. "stopping" when the teardown outlasted the wait (the slot
+    // stays taken until it ends).
+    @JvmStatic
+    fun camera_stop_video_stream(
+        pid: Long,
+        req: Long,
+    ) = reply(pid, req) { MobCameraVideo.stop() }
+
+    // "running facing width height frames keyframes bytes fps dropped".
+    @JvmStatic
+    fun camera_video_stats(): String = MobCameraVideo.stats()
 }
 
 internal class SnapOptions(

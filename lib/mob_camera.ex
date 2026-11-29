@@ -63,6 +63,18 @@ defmodule MobCamera do
       # in render/1:
       {Mob.UI.camera_preview(facing: :back)}
 
+  ## Live H264 video stream
+
+  `start_video_stream/1` encodes the camera in hardware (VideoToolbox on iOS,
+  MediaCodec on Android) and messages the calling process one H264 access
+  unit per frame — ready for `MobWebrtc.send_h264/4`:
+
+      handle_info({:camera, :video_frame, %{bytes: annex_b, keyframe: true | false,
+                                            width: 480, height: 640, timestamp_ms: t}}, socket)
+      handle_info({:camera, :video_error, reason}, socket)
+
+  Show the camera the stream uses with `preview_view/1` (`MobCamera.PreviewView`).
+
   ## When the native side refuses a call
 
   The functions that return the socket keep returning it. When the native side
@@ -336,8 +348,244 @@ defmodule MobCamera do
   defp valid_snap_opt?(:max_size, v), do: is_nil(v) or (is_integer(v) and v > 0)
   defp valid_snap_opt?(:quality, v), do: is_integer(v) and v in 1..100
 
+  @video_defaults %{
+    facing: :front,
+    width: 480,
+    height: 640,
+    fps: 24,
+    bitrate: 800_000,
+    keyframe_interval: 2
+  }
+
+  # How long the blocking video calls wait for an Android reply: a little
+  # longer than the native side's own limit (start has none; facing 3 s;
+  # stop 5 s), so the native answer normally wins.
+  @start_reply_ms 10_000
+  @facing_reply_ms 4_000
+  @stop_reply_ms 6_000
+
+  @typedoc "The camera a video stream or preview uses."
+  @type facing :: :front | :back
+
+  @typedoc "A frame of `start_video_stream/1`, as delivered in `{:camera, :video_frame, frame}`."
+  @type video_frame :: %{
+          bytes: binary(),
+          keyframe: boolean(),
+          width: pos_integer(),
+          height: pos_integer(),
+          timestamp_ms: integer()
+        }
+
+  @typedoc "What `video_stats/0` reads back."
+  @type video_stats :: %{
+          running: boolean(),
+          facing: facing(),
+          width: non_neg_integer(),
+          height: non_neg_integer(),
+          frames_encoded: non_neg_integer(),
+          keyframes: non_neg_integer(),
+          bytes: non_neg_integer(),
+          fps_measured: float(),
+          dropped: non_neg_integer()
+        }
+
+  @doc """
+  Stream the camera as hardware-encoded H264 to the calling process.
+
+  Each encoded frame arrives as
+
+      {:camera, :video_frame, %{bytes: bytes, keyframe: keyframe?, width: w, height: h,
+                                timestamp_ms: t}}
+
+  `bytes` is one Annex-B access unit (start-code delimited NAL units); every
+  keyframe carries its SPS and PPS in-band, so a decoder can join at any
+  keyframe. The stream is Constrained Baseline with no B-frames, 4:2:0,
+  encoded in real-time mode: what browsers and `MobWebrtc.VideoView` decode.
+  Frames are rotated upright to the portrait `width` × `height` and never
+  mirrored (the front camera's self-view in `MobCamera.PreviewView` is).
+  `timestamp_ms` is the capture time on a monotonic clock.
+
+  An error after the stream started arrives as `{:camera, :video_error, reason}`
+  (`{:encoder, detail}` for an encoder failure; on Android `:host_destroyed`
+  when the host activity is destroyed — the stream is torn down first).
+
+  ## Options
+
+  Both platforms honour every value accepted here, or refuse the start; none
+  is clamped.
+
+    * `:facing` — `:front` (default) or `:back`.
+    * `:width`, `:height` — encoded size in pixels, even, `16..1920` each;
+      default `480` × `640`. The camera image is scaled and center-cropped to it.
+    * `:fps` — frames per second, `1..30` (default `24`).
+    * `:bitrate` — target bits per second, `50_000..20_000_000` (default
+      `800_000`); see `set_video_bitrate/1`.
+    * `:keyframe_interval` — whole seconds between keyframes, `1..60` (default
+      `2`); see `request_keyframe/0` for one on demand.
+
+  Returns `:ok` once the camera and encoder are set up, or `{:error, reason}`:
+  `{:invalid_option, key, value}` / `{:unknown_option, key}` (nothing reaches
+  the camera then), `:permission_denied` (request `:camera` first with
+  `Mob.Permissions.request/2`), `:no_camera`, `:already_running`,
+  `{:unsupported, :size | :fps | :bitrate}` (an accepted value this device's
+  camera or encoder can't do), `{:encoder, detail}`, or, on Android,
+  `:bridge_not_registered` and `:stopping` (the previous stream is still
+  tearing down).
+
+  Requires the `:camera` permission. No microphone is involved.
+  """
+  @spec start_video_stream(keyword()) :: :ok | {:error, term()}
+  def start_video_stream(opts \\ []) do
+    with {:ok, native_opts} <- video_stream_opts(opts) do
+      nif().camera_start_video_stream(:json.encode(native_opts))
+      |> await_native(@start_reply_ms, {:error, :timeout})
+    end
+  end
+
+  @doc """
+  Validate `start_video_stream/1` options and build the map sent to the NIF.
+  Pure function exposed so tests can pin defaults and serialisation.
+
+      iex> MobCamera.video_stream_opts(facing: :back)
+      {:ok, %{"facing" => "back", "width" => 480, "height" => 640, "fps" => 24,
+              "bitrate" => 800_000, "keyframe_interval" => 2}}
+  """
+  @spec video_stream_opts(keyword()) ::
+          {:ok, map()} | {:error, {:invalid_option, atom(), term()} | {:unknown_option, term()}}
+  def video_stream_opts(opts) when is_list(opts) do
+    Enum.reduce_while(opts, {:ok, @video_defaults}, fn
+      {key, value}, {:ok, acc} when is_map_key(@video_defaults, key) ->
+        if valid_video_opt?(key, value),
+          do: {:cont, {:ok, Map.put(acc, key, value)}},
+          else: {:halt, {:error, {:invalid_option, key, value}}}
+
+      {key, _value}, _acc ->
+        {:halt, {:error, {:unknown_option, key}}}
+
+      other, _acc ->
+        {:halt, {:error, {:unknown_option, other}}}
+    end)
+    |> case do
+      {:ok, o} ->
+        {:ok,
+         %{
+           "facing" => Atom.to_string(o.facing),
+           "width" => o.width,
+           "height" => o.height,
+           "fps" => o.fps,
+           "bitrate" => o.bitrate,
+           "keyframe_interval" => o.keyframe_interval
+         }}
+
+      error ->
+        error
+    end
+  end
+
+  defp valid_video_opt?(:facing, v), do: v in [:front, :back]
+
+  defp valid_video_opt?(key, v) when key in [:width, :height],
+    do: is_integer(v) and v in 16..1920 and rem(v, 2) == 0
+
+  defp valid_video_opt?(:fps, v), do: is_integer(v) and v in 1..30
+  defp valid_video_opt?(:bitrate, v), do: is_integer(v) and v in 50_000..20_000_000
+  defp valid_video_opt?(:keyframe_interval, v), do: is_integer(v) and v in 1..60
+
+  @doc """
+  Switch the running video stream to the `:front` or `:back` camera without
+  restarting the encoder. The next frame is a keyframe.
+
+  Returns `{:error, :not_running}` with no stream, `{:error, :no_camera}` when
+  the device has no camera with that facing, `{:error, {:unsupported, :fps}}`
+  when that camera can't run at the stream's frame rate (the stream stays on
+  the camera it had).
+
+  On Android it returns once the new camera's first frame (a keyframe) has
+  been delivered, so no frame of the old camera follows `:ok`; it gives
+  `{:error, :timeout}` when that takes more than 3 s, and
+  `{:error, :switching}` at once while another switch is still pending (one
+  switch at a time).
+  """
+  @spec set_video_facing(facing()) :: :ok | {:error, term()}
+  def set_video_facing(facing) when facing in [:front, :back],
+    do:
+      nif().camera_set_video_facing(facing) |> await_native(@facing_reply_ms, {:error, :timeout})
+
+  def set_video_facing(other), do: {:error, {:invalid_option, :facing, other}}
+
+  @doc """
+  Make the next encoded frame of the running stream a keyframe (with SPS/PPS),
+  e.g. when a receiver asks for one (RTCP PLI). A no-op with no stream.
+  """
+  @spec request_keyframe() :: :ok
+  def request_keyframe, do: nif().camera_request_keyframe()
+
+  @doc """
+  Change the running stream's target bitrate, in bits per second
+  (`50_000..20_000_000`, as for `start_video_stream/1`), without a restart —
+  e.g. from congestion feedback. A no-op with no stream.
+
+  Returns `{:error, {:invalid_option, :bitrate, bps}}` outside that range
+  (nothing reaches the encoder then), or, on Android,
+  `{:error, {:unsupported, :bitrate}}` when the running encoder can't do it.
+  """
+  @spec set_video_bitrate(integer()) :: :ok | {:error, term()}
+  def set_video_bitrate(bps) do
+    if valid_video_opt?(:bitrate, bps),
+      do: nif().camera_set_video_bitrate(bps),
+      else: {:error, {:invalid_option, :bitrate, bps}}
+  end
+
+  @doc """
+  Stop the video stream: no `{:camera, :video_frame, _}` follows once this
+  returns. A no-op with no stream.
+
+  On Android, `{:error, :stopping}` means the teardown outlasted 5 s: no
+  frame follows either way, but a new `start_video_stream/1` answers
+  `{:error, :stopping}` until the teardown has ended.
+  """
+  @spec stop_video_stream() :: :ok | {:error, :stopping}
+  def stop_video_stream,
+    do: nif().camera_stop_video_stream() |> await_native(@stop_reply_ms, {:error, :stopping})
+
+  @doc """
+  Counters of the current (or, once stopped, the last) video stream:
+  `frames_encoded`, `keyframes` and `bytes` since it started, `fps_measured`
+  over about the last second, and `dropped` — camera frames that were not
+  encoded (late, or the encoder refused them). `running` is `false` with no
+  stream.
+  """
+  @spec video_stats() :: video_stats()
+  def video_stats, do: nif().camera_video_stats()
+
+  @doc """
+  A `MobCamera.PreviewView` element: the camera the running video stream
+  uses, aspect-fill, mirrored for the front camera. Options: `:id` (atom,
+  unique per screen), `:width`, `:height` (points/dp).
+
+  In `~MOB`, `<NativeView module={MobCamera.PreviewView} id={:self_view} ... />`
+  is the same element (`<CameraPreview>` is core's `Mob.UI.camera_preview/1`).
+  """
+  @spec preview_view(keyword()) :: map()
+  def preview_view(opts), do: Mob.UI.native_view(MobCamera.PreviewView, opts)
+
   # The NIF module. Tests put a stub in the :mob_camera app env.
   defp nif, do: Application.get_env(:mob_camera, :nif, :mob_camera_nif)
+
+  # Android's start/facing/stop NIFs return {:pending, ref} at once (no
+  # scheduler is held while the camera works) and send
+  # {:mob_camera_reply, ref, result} to this process when done; iOS answers
+  # directly, which passes through. A reply that only arrives after the
+  # timeout stays in the caller's mailbox as an ordinary message.
+  defp await_native({:pending, ref}, timeout, on_timeout) do
+    receive do
+      {:mob_camera_reply, ^ref, result} -> result
+    after
+      timeout -> on_timeout
+    end
+  end
+
+  defp await_native(result, _timeout, _on_timeout), do: result
 
   defp warn_on_error({:error, reason}, function) do
     Logger.warning("MobCamera.#{function}: the native side refused the call: #{inspect(reason)}")

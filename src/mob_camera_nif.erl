@@ -16,7 +16,13 @@
     camera_stop_preview/0,
     camera_start_frame_stream/1,
     camera_stop_frame_stream/0,
-    camera_snap/1
+    camera_snap/1,
+    camera_start_video_stream/1,
+    camera_set_video_facing/1,
+    camera_request_keyframe/0,
+    camera_set_video_bitrate/1,
+    camera_stop_video_stream/0,
+    camera_video_stats/0
 ]).
 -on_load(init/0).
 
@@ -45,4 +51,24 @@ camera_stop_frame_stream() ->
     erlang:nif_error(nif_not_loaded).
 
 camera_snap(_Json) ->
+    erlang:nif_error(nif_not_loaded).
+
+%% H264 video stream (MobCamera.start_video_stream/1 and friends). Frames go
+%% to the pid that called camera_start_video_stream/1.
+camera_start_video_stream(_Json) ->
+    erlang:nif_error(nif_not_loaded).
+
+camera_set_video_facing(_Facing) ->
+    erlang:nif_error(nif_not_loaded).
+
+camera_request_keyframe() ->
+    erlang:nif_error(nif_not_loaded).
+
+camera_set_video_bitrate(_Bps) ->
+    erlang:nif_error(nif_not_loaded).
+
+camera_stop_video_stream() ->
+    erlang:nif_error(nif_not_loaded).
+
+camera_video_stats() ->
     erlang:nif_error(nif_not_loaded).
