@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
 ### Fixed
 - **Compiles against Android API 37 (MOB-619).** The API 37 SDK marks
   `MediaCodecInfo.CodecCapabilities.getVideoCapabilities()` and
