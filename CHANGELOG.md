@@ -8,6 +8,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Fixed
+- **Compiles against Android API 37 (MOB-619).** The API 37 SDK marks
+  `MediaCodecInfo.CodecCapabilities.getVideoCapabilities()` and
+  `getEncoderCapabilities()` `@Nullable`, so the video stream's encoder
+  selection (`MobCameraVideo.kt`) failed to compile in an app with
+  `compileSdk 37`, as mob_new's template now has. An AVC encoder that reports
+  no video capabilities is now skipped (logged, like one without Baseline),
+  and one with no encoder capabilities counts as not supporting CBR. Both
+  getters return non-null for a real video encoder, so devices pick the same
+  encoder as before.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

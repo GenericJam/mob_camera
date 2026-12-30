@@ -410,7 +410,16 @@ internal object MobCameraVideo {
             val profiles = caps.profileLevels.map { it.profile }
             val cbp = CodecProfileLevel.AVCProfileConstrainedBaseline in profiles
             if (!cbp && CodecProfileLevel.AVCProfileBaseline !in profiles) continue
+            // Both capability getters are @Nullable from the API 37 SDK on (a
+            // codec that isn't a video codec, or not an encoder, has none). An
+            // AVC encoder without video capabilities can't be checked against
+            // the size, rate and bitrate, so it is skipped like one that lacks
+            // Baseline; without encoder capabilities, CBR counts as unsupported.
             val vc = caps.videoCapabilities
+            if (vc == null) {
+                Log.i(TAG, "[mob_camera] ${info.name}: no video capabilities, skipped")
+                continue
+            }
             val why =
                 when {
                     !vc.isSizeSupported(cfg.width, cfg.height) -> "unsupported:size"
@@ -419,7 +428,8 @@ internal object MobCameraVideo {
                     else -> null
                 }
             if (why == null) {
-                val cbr = caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                val cbr = caps.encoderCapabilities
+                    ?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true
                 return EncoderChoice(info.name, cbp, cbr, vc.bitrateRange)
             }
             Log.i(TAG, "[mob_camera] ${info.name}: $why for ${cfg.width}x${cfg.height}@${cfg.fps} ${cfg.bitrate}bps")
